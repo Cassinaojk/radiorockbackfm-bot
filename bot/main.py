@@ -42,7 +42,7 @@ from google import genai
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 
-print("RÁDIO ROCKBACK FM - ROBÔ DE NOTÍCIAS 4.1 (1 Post por Execução + Modelo IA 3.8)")
+print("RÁDIO ROCKBACK FM - ROBÔ DE NOTÍCIAS 4.2 (Caixas de Código + Correção de Espaçamento)")
 
 BLOGGER_BLOG_ID = os.environ["BLOGGER_BLOG_ID"]
 GOOGLE_CLIENT_ID = os.environ["GOOGLE_CLIENT_ID"]
@@ -95,8 +95,7 @@ TITLE_BLOCK_TERMS = (
 )
 
 # =====================================================================
-# AQUI ESTÃO AS DUAS IMAGENS QUE VOCÊ PEDIU PARA BLOQUEAR
-# O robô não vai usar essas imagens no 2º parágrafo
+# IMAGENS BLOQUEADAS (Não usar no 2º parágrafo)
 # =====================================================================
 BLOCKED_IMAGES = (
     "https://whiplash.net/imagens/whip_thumb_512.png",
@@ -118,7 +117,7 @@ SHARE_DOMAINS = ("pinterest.","reddit.com/submit","facebook.com/sharer","twitter
 VIDEO_HOSTS = ("youtube.com/embed/","youtube.com/watch","youtube-nocookie.com/embed/","youtu.be/","player.vimeo.com","vimeo.com/video","facebook.com/plugins/video","web.facebook.com/plugins/video","instagram.com/p/","instagram.com/reel/","instagram.com/tv/","dailymotion.com/embed","twitch.tv/","streamable.com/e/","rumble.com/embed")
 
 s = requests.Session()
-s.headers.update({"User-Agent": "Mozilla/5.0 (compatible; RockBackFMBot/4.1)"})
+s.headers.update({"User-Agent": "Mozilla/5.0 (compatible; RockBackFMBot/4.2)"})
 
 gemini_calls = 0
 gemini_quota_hit = False
@@ -203,10 +202,6 @@ def article_date(x):
             if d: return d
     return None
 
-# =====================================================================
-# AQUI É FEITA A EXTRAÇÃO DA IMAGEM ORIGINAL
-# Se a imagem for uma das duas bloqueadas, ela é ignorada.
-# =====================================================================
 def image_original(x):
     candidates = []
     for sel in ('meta[property="og:image"]','meta[property="og:image:secure_url"]','meta[name="twitter:image"]','meta[name="twitter:image:src"]','meta[itemprop="image"]'):
@@ -217,7 +212,6 @@ def image_original(x):
             if u.startswith(("http://", "https://")): 
                 candidates.append(u)
 
-    # Verifica se a imagem encontrada não está na lista de bloqueio
     for u in candidates:
         if u not in BLOCKED_IMAGES:
             return u
@@ -277,10 +271,6 @@ def get_article(url):
     if len(text) < MIN_SOURCE_CHARS or len(paragraphs) < MIN_SOURCE_PARAGRAPHS: return None
     
     vv = videos(x)
-    # =====================================================================
-    # AQUI DEFINE QUE A IMAGEM ORIGINAL VAI PARA O 2º PARÁGRAFO
-    # Se a imagem for vazia (por ser bloqueada), não insere nada.
-    # =====================================================================
     inline_imgs = [{"url": img, "after_paragraph": 2, "is_main": True}] if img else []
     return {"url": normalize_url(url), "title": title, "date": d, "image": img, "text": text[:16000], "videos": vv, "inline_images": inline_imgs}
 
@@ -418,7 +408,8 @@ REGRAS:
 2. A matéria deve ter 700 a 1200 palavras.
 3. Título novo e jornalístico; resumo de 2-3 frases.
 4. Se for sobre assunto alheio a rock/metal, marque publicar=false.
-5. Retorne SOMENTE JSON válido.
+5. Se houver comandos de terminal ou listas de comandos, formate-os usando blocos de código markdown (```bash ... ```).
+6. Retorne SOMENTE JSON válido.
 
 FORMATO:
 {{"publicar":true,"titulo":"...","resumo":"...","materia":"...","assunto_principal":"...","palavras_chave":["..."],"categoria_seo":"..."}}
@@ -483,8 +474,18 @@ def build_seo_payload(article, generated, final_image="", image_origin=""):
     assunto = str(generated.get("assunto_principal","")).strip()
     cat = str(generated.get("categoria_seo","")).strip()
     palavras = list(generated.get("palavras_chave", []) or [])
+    
+    # --- CORREÇÃO DO ESPAÇAMENTO DO TÍTULO ---
     title = tb
-    if SEO_TITLE_SUFFIX and not title.lower().endswith(SEO_TITLE_SUFFIX.lower()): title = f"{tb}{SEO_TITLE_SUFFIX}"
+    if SEO_TITLE_SUFFIX:
+        suffix_clean = SEO_TITLE_SUFFIX.lstrip()
+        if not title.lower().endswith(suffix_clean.lower()):
+            if title.endswith("|"):
+                title = f"{title} {suffix_clean}"
+            else:
+                title = f"{title} {SEO_TITLE_SUFFIX}"
+    # ----------------------------------------
+
     description = _truncate(resumo or re.sub(r"\s+", " ", BeautifulSoup(materia, "html.parser").get_text(" ", strip=True))[:SEO_DESCRIPTION_MAX], SEO_DESCRIPTION_MAX)
     kw = []
     if assunto: kw.append(assunto)
@@ -550,15 +551,72 @@ def _render_inline_image_html(img_url, alt_text):
             'box-shadow:0 4px 12px rgba(0,0,0,0.10);display:block;'
             'margin-left:auto;margin-right:auto;"></p>')
 
-# =====================================================================
-# AQUI É FEITA A MONTAGEM DO HTML FINAL DO POST
-# =====================================================================
+# ============== FORMATADOR DE CAIXAS DE CÓDIGO ==============
+def formatar_caixas_codigo(texto):
+    """Transforma blocos de comandos em caixas estilo terminal com botão de copiar."""
+    texto = str(texto or "")
+    
+    # Expressão regular para capturar blocos de código markdown ```bash ... ``` ou ``` ... ```
+    pattern = re.compile(r'```(?:bash|sh|shell|console|terminal)?\s*\n(.*?)\n```', re.DOTALL | re.IGNORECASE)
+    
+    # Se encontrar blocos de código markdown, substitui
+    if pattern.search(texto):
+        def replace_markdown(match):
+            return renderizar_bloco_terminal(match.group(1).split('\n'))
+        texto = pattern.sub(replace_markdown, texto)
+        return texto
+        
+    # Caso contrário, faz a detecção linha a linha
+    prefixos = ('sudo ', 'apt ', 'apt-get ', 'yum ', 'dnf ', 'pacman ', 'snap ', 'git ', 'docker ', 'systemctl ', 'chmod ', 'chown ', 'mkdir ', 'cd ', 'ls ', 'cp ', 'mv ', 'rm ', 'nano ', 'vim ', 'echo ', 'export ', 'source ', 'curl ', 'wget ', 'pip ', 'npm ', 'node ', 'python ')
+    
+    linhas = texto.split('\n')
+    saida = []
+    bloco_codigo = []
+    
+    for linha in linhas:
+        l = linha.strip()
+        # Verifica se é um comando ou parte de um bloco
+        if l.startswith(prefixos) or (bloco_codigo and l.startswith(('-', '&&', '||')) and not l.endswith('.')):
+            bloco_codigo.append(linha)
+        else:
+            if bloco_codigo:
+                saida.append(renderizar_bloco_terminal(bloco_codigo))
+                bloco_codigo = []
+            saida.append(linha)
+    
+    if bloco_codigo:
+        saida.append(renderizar_bloco_terminal(bloco_codigo))
+        
+    return '\n'.join(saida)
+
+def renderizar_bloco_terminal(linhas):
+    """Cria o HTML do terminal com botão de copiar."""
+    comando_texto = '\n'.join([l.strip() for l in linhas if l.strip()])
+    
+    # Escapa HTML para evitar quebras no visual
+    comando_escapado = comando_texto.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
+    
+    # Prepara o texto para ser passado ao JavaScript com segurança (sem quebras de linha reais)
+    comando_js = json.dumps(comando_texto)
+    
+    return f'''
+    <div style="margin: 20px 0; border-radius: 8px; overflow: hidden; border: 1px solid #3c4043; background-color: #1e1e1e; box-shadow: 0 4px 12px rgba(0,0,0,0.15);">
+        <div style="display: flex; justify-content: space-between; align-items: center; background-color: #2d2d2d; padding: 8px 15px; border-bottom: 1px solid #3c4043;">
+            <div style="display: flex; align-items: center; gap: 8px;">
+                <span style="font-size: 14px; font-weight: 600; color: #a0a0a0; font-family: 'Segoe UI', Arial, sans-serif;">Terminal</span>
+                <span style="font-size: 12px; color: #666; font-family: 'Courier New', monospace;">({len(linhas)} linhas)</span>
+            </div>
+            <button onclick='navigator.clipboard.writeText({comando_js}).then(() => {{ this.innerText = "Copiado!"; setTimeout(() => this.innerText = "Copiar", 2000); }})' style="background-color: #3c4043; color: #fff; border: none; padding: 6px 12px; border-radius: 4px; cursor: pointer; font-size: 12px; font-family: 'Segoe UI', Arial, sans-serif; transition: background 0.2s;">Copiar</button>
+        </div>
+        <pre style="margin: 0; padding: 15px; overflow-x: auto; font-family: 'Fira Code', 'Courier New', monospace; font-size: 14px; color: #e0e0e0; line-height: 1.5; background-color: #1e1e1e; text-align: left;"><code>{comando_escapado}</code></pre>
+    </div>
+    '''
+
 def html(article, generated, final_image="", image_origin="", seo=None):
     seo = seo or {}
     tb = seo.get("titulo_base") or generated.get("titulo","")
     st = tb.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace('"',"&quot;")
     
-    # Imagem de DESTAQUE (topo do post) - Vem da sequência do GitHub (IMAGENS_PADRAO)
     iu = final_image or article["image"]
     si = iu.replace("&","&amp;").replace('"',"&quot;")
     
@@ -567,36 +625,44 @@ def html(article, generated, final_image="", image_origin="", seo=None):
     content = []
     if head: content.append(head)
     
-    # Insere o Título, Resumo e a Imagem de Destaque do GitHub
     content.extend([f'<p><strong>{generated["resumo"]}</strong></p>', f'<p><img src="{si}" alt="{st}" title="{st}" width="1200" height="630" style="max-width:100%;height:auto;border-radius:12px;"></p>'])
     
-    # Processa os parágrafos e insere a imagem ORIGINAL após o 2º parágrafo
-    paras = [p.strip() for p in re.split(r"\n+", generated["materia"]) if p.strip()]
+    # Aplica a formatação de código na matéria gerada
+    materia_formatada = formatar_caixas_codigo(generated["materia"])
+    
+    # Separa a matéria em parágrafos, mas mantém as divs de código intactas
+    partes = [p.strip() for p in re.split(r'\n{2,}', materia_formatada) if p.strip()]
+    
     imgs = list(article.get("inline_images") or [])[:1]
     imgs.sort(key=lambda x: x.get("after_paragraph", 9999))
-    parts = []; idx = 0; total = len(paras)
+    
+    partes_finais = []
+    idx = 0
+    total = len(partes)
     
     for im in imgs:
         t = im.get("after_paragraph", 9999)
         try: t = int(t)
         except Exception: t = 9999
         t = max(0, min(t, total))
-        
-        # Adiciona os parágrafos até chegar no ponto da imagem
-        while idx < t: 
-            parts.append(f"<p>{paras[idx]}</p>"); 
+        while idx < t:
+            if partes[idx].startswith('<div'):
+                partes_finais.append(partes[idx])
+            else:
+                partes_finais.append(f"<p>{partes[idx]}</p>")
             idx += 1
-            
-        # Insere a imagem original (se existir e não estiver bloqueada)
         r = _render_inline_image_html(im.get("url",""), tb)
-        if r: parts.append(r)
+        if r: partes_finais.append(r)
         
-    # Termina de adicionar o resto dos parágrafos
-    while idx < total: 
-        parts.append(f"<p>{paras[idx]}</p>"); 
+    while idx < total:
+        if partes[idx].startswith('<div'):
+            partes_finais.append(partes[idx])
+        else:
+            partes_finais.append(f"<p>{partes[idx]}</p>")
         idx += 1
         
-    content.extend(parts)
+    content.extend(partes_finais)
+    
     for vu in article["videos"]:
         content.append('<div style="margin:24px 0;"><div style="position:relative;width:100%;padding-bottom:56.25%;height:0;overflow:hidden;border-radius:12px;">'
                        f'<iframe src="{vu}" style="position:absolute;top:0;left:0;width:100%;height:100%;border:0;" frameborder="0" allowfullscreen loading="lazy"></iframe>'
@@ -631,7 +697,6 @@ def main():
     gen_client = genai.Client(api_key=GEMINI_API_KEY)
     api = blogger()
     
-    # Busca dados para não repetir links
     old_blog_urls, old_source_urls = get_all_existing_data(api)
 
     candidates = []
@@ -674,7 +739,6 @@ def main():
             if gemini_quota_hit: break
             continue
 
-        # Imagem Padrão do GitHub (Destaque)
         contador = ler_contador_imagem()
         final_image = IMAGENS_PADRAO[contador - 1]
         image_origin = f"Imagem padrão do repositório (índice {contador}/10)"
@@ -704,7 +768,6 @@ def main():
                 except Exception as e: print(f"⚠ SEO canonical: {e}")
             print(f"✓ Publicada: {seo['title'].strip()}")
             
-            # Se publicou 1, encerra a execução
             break 
             
         except Exception as exc:
@@ -716,5 +779,5 @@ def main():
     print(f"Ignoradas: {ignored}")
     print(f"Falhas: {failed}")
 
-print("VERSÃO 4.1 ATIVA: 1 Post por Execução | Modelo IA 3.8 | Sem Filtros")
+print("VERSÃO 4.2 ATIVA: Caixas de Código + Correção de Espaçamento | 1 Post por Execução")
 main()
